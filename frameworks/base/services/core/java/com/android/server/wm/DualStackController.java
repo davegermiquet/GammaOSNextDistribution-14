@@ -13,23 +13,74 @@ package com.android.server.wm;
 
 import static android.view.Display.DEFAULT_DISPLAY;
 import static android.view.Display.TYPE_INTERNAL;
+import static android.content.Intent.ACTION_SCREEN_ON;
+import static android.content.Intent.ACTION_SCREEN_OFF;
+ 
+import android.app.ActivityManager;
+import android.app.IApplicationThread;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 
+import android.content.BroadcastReceiver;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Rect;
 import android.app.TaskStackListener;
+import android.hardware.input.InputManager;
+import android.os.Process;
+import android.os.SystemClock;
 import android.os.SystemProperties;
+import android.os.UserHandle;
+import android.provider.Settings;
 import android.util.ArraySet;
 import android.util.Slog;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.DisplayInfo;
 import android.view.SurfaceControl;
 import android.view.SurfaceControl.Transaction;
 
+import java.io.File;
+import java.lang.reflect.Method;
+import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Arrays;
+
 final class DualStackController {
     private static final String TAG = "DualStackController";
+ 
+    // Avoid hot-path logging overhead unless explicitly enabled.
+    private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
 
     private static final String PROP_ENABLED = "persist.gammaos.dualstack.enabled";
     private static final String PROP_SWAP = "persist.gammaos.dualstack.swap";
     private static final String PROP_PKGS = "persist.gammaos.dualstack.pkgs";
+    private static final String PROP_KILL_PKGS = "persist.gammaos.dualstack.killpackages.enabled";
+    private static final String PROP_LAUNCH_GUARD_ENABLED = "persist.gammaos.launch.guard.enabled";
+ 
+    private static final String PACKAGE_LAUNCHER3 = "com.android.launcher3";
+
+    // Runtime (non-persistent) signal used by DisplayManagerService to hide the secondary
+    // internal display from apps while dual-stack is actively mirroring.
+    private static final String PROP_RUNTIME_ACTIVE = "sys.gammaos.dualstack.active";
+ 
+    // Packages that must never be force-stopped by DualStack kill logic.
+    // Explicitly includes launchers/providers you listed as "never kill".
+    private static final String[] NEVER_KILL_PACKAGES = new String[] {
+            "com.android.providers.media",
+            "com.android.externalstorage",
+            "com.android.providers.downloads",
+            "com.android.mtp",
+            "com.android.launcher3",
+            "android.ext.services",
+            "org.lineageos.audiofx",
+            "com.android.providers.media.module",
+            "com.android.devicelockcontroller",
+    };
 
     private static final int DUALSTACK_TALL_WIDTH = 640;
     private static final int DUALSTACK_TALL_HEIGHT = 960;
@@ -37,6 +88,17 @@ final class DualStackController {
     private final WindowManagerService mWm;
 
     private boolean mEnabled;
+    private boolean mKillPackagesEnabled;
+    private String mLastPkgsRaw = null;
+    private boolean mLastPropEnabled;
+    private boolean mLastPropSwap;
+    private boolean mLastPropKillPkgs;
+    private int mLastKillTaskId = -1;
+    private int mLastElevateTaskId = -1;
+    private int mElevateSeq = 0;
+
+    private static final int DUALSTACK_ELEVATE_ATTEMPTS = 3;
+    private static final int DUALSTACK_ELEVATE_INTERVAL_MS = 5000;
 
     // Which Task (not just Activity) is currently being dual-stacked on DEFAULT_DISPLAY.
     // DraStic bounces between multiple activities (DraSticActivity, DraSticEmuActivity,
@@ -62,10 +124,52 @@ final class DualStackController {
     private boolean mClearingTallSize;
     // Re-try latch used when we enabled dual-stack but the BLAST wasn't up yet
     private boolean mAwaitingFirstValidSurface;
+ 
+    // While dual-stack is active, keep display-2 "mirror-only":
+    //  - Hide secondary windowing layer so nothing beneath the mirror is composited.
+    //  - Purge any tasks that attempt to exist on the secondary display, killing their
+    //    processes so they stop producing buffers (and thus stop Skia/GammaShader work).
+    private static final long SECONDARY_PURGE_MIN_INTERVAL_MS = 2000;
+
+    private boolean mSecondaryContentHidden;
+    private long mLastSecondaryPurgeUptimeMs;
+    // Reuse temporary lists to reduce allocations during purge cycles.
+    private final ArrayList<Task> mTmpSecondaryTasksToRemove = new ArrayList<>();
+    private final ArrayList<Boolean> mTmpSecondaryKillProcFlags = new ArrayList<>();
+
+    // Best-effort: disable bilinear filtering on mirror layers (nearest-neighbor) to reduce
+    // GPU cost during DualStack. We use reflection so we do not hard-depend on a specific
+    // SurfaceControl.Transaction API surface across branches/vendors.
+    private static volatile boolean sFilterMethodResolved;
+    private static volatile Method sSetFilteringMethod;
 
     DualStackController(WindowManagerService wm) {
         mWm = wm;
         reloadProperties();
+
+        // Ensure dual-stack state is re-applied across sleep/wake. Without this, we can end up
+        // with the dual-stack app still running but not re-projected until a UI gesture causes
+        // a traversal/focus change (for example swiping for taskbar).
+        final IntentFilter filter = new IntentFilter();
+        filter.addAction(ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
+        wm.mContext.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                // Re-run dual-stack projection logic shortly after screen-on/unlock.
+                mWm.mH.post(() -> {
+                    synchronized (mWm.mGlobalLock) {
+                        WindowManagerService.boostPriorityForLockedSection();
+                        try {
+                            final DisplayContent dc = mWm.mRoot.getDisplayContent(DEFAULT_DISPLAY);
+                            if (dc != null) maybeApplyDisplayProjectionsLocked(dc);
+                        } finally {
+                            WindowManagerService.resetPriorityAfterLockedSection();
+                        }
+                    }
+                });
+            }
+        }, filter);
 
         // Re-apply dual-stack transforms whenever focus changes (e.g. menu ↔ gameplay).
         wm.mAtmService.getTaskChangeNotificationController()
@@ -90,18 +194,41 @@ final class DualStackController {
     }
 
     private void reloadProperties() {
-        mEnabled = SystemProperties.getBoolean(PROP_ENABLED, false);
-        mSwapHalves = SystemProperties.getBoolean(PROP_SWAP, false);
+        // SystemProperties reads are cheap, but parsing/splitting/allocating is not.
+        // Cache property values and only rebuild whitelist when the raw string changes.
+        final boolean enabled = SystemProperties.getBoolean(PROP_ENABLED, false);
+        final boolean swap = SystemProperties.getBoolean(PROP_SWAP, false);
+        final boolean killPkgs = SystemProperties.getBoolean(PROP_KILL_PKGS, false);
         final String raw = SystemProperties.get(PROP_PKGS, "");
-        final ArraySet<String> list = new ArraySet<>();
-        if (raw != null && !raw.isEmpty()) {
-            final String[] parts = raw.split(",");
-            for (int i = 0; i < parts.length; i++) {
-                final String p = parts[i].trim();
-                if (!p.isEmpty()) list.add(p);
+
+        if (enabled != mLastPropEnabled) {
+            mEnabled = enabled;
+            mLastPropEnabled = enabled;
+        }
+        if (swap != mLastPropSwap) {
+            mSwapHalves = swap;
+            mLastPropSwap = swap;
+        }
+        if (killPkgs != mLastPropKillPkgs) {
+            mKillPackagesEnabled = killPkgs;
+            mLastPropKillPkgs = killPkgs;
+        }
+
+        if (mLastPkgsRaw == null || !mLastPkgsRaw.equals(raw)) {
+            mLastPkgsRaw = raw;
+            final ArraySet<String> list = new ArraySet<>();
+            if (!raw.isEmpty()) {
+                final String[] parts = raw.split(",");
+                for (int i = 0; i < parts.length; i++) {
+                    final String p = parts[i].trim();
+                    if (!p.isEmpty()) list.add(p);
+                }
+            }
+            mWhitelist = list;
+            if (DEBUG) {
+                Slog.d(TAG, "Reloaded whitelist, size=" + mWhitelist.size());
             }
         }
-        mWhitelist = list;
     }
 
     private boolean isEligibleTopApp(ActivityRecord r) {
@@ -124,30 +251,47 @@ final class DualStackController {
     }
 
     /**
-     * Returns true if there is any resumed, visible activity from a whitelisted package
-     * on the default display. This lets us keep the tall override as long as the package
-     * is in the foreground, regardless of which concrete ActivityRecord is on top.
+     * Returns the best available "top" activity candidate on DEFAULT_DISPLAY for determining
+     * whether DualStack must be active.
+     *
+     * We intentionally do NOT require RESUMED here, because during in-task activity transitions
+     * (e.g. Drastic GameMenu -> EmuActivity) and sleep/wake, there can be brief windows where
+     * no activity is RESUMED yet, and tearing down DualStack in that gap causes the forced
+     * tall size to be cleared (your observed regression).
      */
-    private boolean isWhitelistedPackageInForegroundOnDefaultDisplay() {
-        if (!mEnabled || mWhitelist.isEmpty()) {
-            return false;
+    private ActivityRecord getTopCandidateOnDefaultDisplay() {
+        final DisplayContent dc0 = mWm.mRoot.getDisplayContent(DEFAULT_DISPLAY);
+        if (dc0 == null) return null;
+
+        // Prefer the system's notion of top-resumed if available.
+        final ActivityRecord topResumed = mWm.mRoot.getTopResumedActivity();
+        if (topResumed != null && topResumed.getDisplayId() == DEFAULT_DISPLAY) {
+            return topResumed;
         }
 
-        final boolean[] found = new boolean[1];
-        mWm.mRoot.forAllActivities((r) -> {
-            if (found[0] || r == null) return;
-            if (!isEligibleTopApp(r)) return;
-            if (r.getDisplayId() != DEFAULT_DISPLAY) return;
-            if (!r.isVisibleRequested()) return;
-            if (!r.isState(ActivityRecord.State.RESUMED)) return;
-            found[0] = true;
-        });
-        return found[0];
+        // Otherwise fall back to the focused root task's top-most activity.
+        final Task focused = dc0.getFocusedRootTask();
+        if (focused != null) {
+            final ActivityRecord topMost = focused.getTopMostActivity();
+            if (topMost != null) return topMost;
+        }
+
+        // Final fallback: if we already have an active dual-stack task on DEFAULT_DISPLAY,
+        // keep it alive across transient gaps.
+        if (mActiveTask != null && mActiveTask.getDisplayId() == DEFAULT_DISPLAY) {
+            final ActivityRecord last = mActiveTask.getTopMostActivity();
+            if (last != null) return last;
+        }
+
+        return null;
     }
 
     void updateMirroringIfNeeded(Transaction t) {
         reloadProperties();
         if (!mEnabled) {
+            setRuntimeDualStackActive(false);
+            mLastKillTaskId = -1;
+            mLastElevateTaskId = -1;
             clearForcedTallSizeIfNeeded();
             teardown(t);
             return;
@@ -155,6 +299,9 @@ final class DualStackController {
 
         final DisplayContent primary = mWm.mRoot.getDisplayContent(DEFAULT_DISPLAY);
         if (primary == null) {
+            setRuntimeDualStackActive(false);
+            mLastKillTaskId = -1;
+            mLastElevateTaskId = -1;
             clearForcedTallSizeIfNeeded();
             teardown(t);
             return;
@@ -162,42 +309,47 @@ final class DualStackController {
 
         final DisplayContent secondary = findSecondaryInternalDisplayLocked();
         if (secondary == null) {
+            setRuntimeDualStackActive(false);
+            mLastKillTaskId = -1;
+            mLastElevateTaskId = -1;
             clearForcedTallSizeIfNeeded();
             teardown(t);
             return;
         }
 
-        // Only keep dual-stack active while some ACTUALLY RESUMED activity from a
-        // whitelisted package is in the foreground on the default display. We key
-        // the "session" on the Task so that internal activity swaps (Emu <-> GameMenu)
-        // do not tear down the mirror.
-        final boolean pkgInFg = isWhitelistedPackageInForegroundOnDefaultDisplay();
-        if (!pkgInFg) {
+        // Decide whether DualStack must be active based on the current top candidate on
+        // DEFAULT_DISPLAY, not strictly on RESUMED. This prevents teardown during activity
+        // swap gaps and sleep/wake transitions.
+        final ActivityRecord top = getTopCandidateOnDefaultDisplay();
+        if (top == null) {
+            // Transient gap: do not tear down, just wait for the next traversal/event.
+            return;
+        }
+
+        final Task topTask = top.getTask();
+        if (topTask == null) {
+            // No task yet (rare transient). Keep state alive; avoid clearing forced size here.
+            return;
+        }
+
+        if (!mWhitelist.contains(top.packageName)) {
+            // Top default-display task is not dualstack-eligible: exit immediately.
+            setRuntimeDualStackActive(false);
+            mLastKillTaskId = -1;
             clearForcedTallSizeIfNeeded();
             teardown(t);
             return;
         }
  
-        final ActivityRecord top = mWm.mRoot.getTopResumedActivity();
-        if (top == null || top.getDisplayId() != DEFAULT_DISPLAY) {
-            // Package is still considered foreground, but we do not yet have a
-            // concrete top activity with a surface. Keep any existing dual-stack
-            // state alive and wait for the next traversal.
-            return;
-        }
-
-        final Task topTask = top.getTask();
-        if (topTask == null || !mWhitelist.contains(top.packageName)) {
-            // This should not normally happen if pkgInFg is true, but be defensive.
-            clearForcedTallSizeIfNeeded();
-            teardown(t);
-            return;
-        }
+        // Dual-stack is actively in-session. This is used by DMS to hide the secondary internal
+        // display from apps so they cannot present/render to it directly.
+        setRuntimeDualStackActive(true);
 
         applyForcedTallSizeIfNeeded();
 
         // Treat the dual-stack "session" as Task-scoped, not Activity-scoped.
         // This avoids tearing down mirrors on Emu <-> GameMenu swaps within the same task.
+        final boolean enteringNewDualStackTask = mActiveTask != topTask;
         final boolean taskOrDisplayChanged =
                 mActiveTask != topTask
                 || mSecondaryDisplayId != secondary.getDisplayId();
@@ -207,13 +359,29 @@ final class DualStackController {
             mActiveTask = topTask;
             mSecondaryDisplayId = secondary.getDisplayId();
         }
+
+        if (enteringNewDualStackTask) {
+            maybeKillBackgroundAppsForDualStackLocked(topTask, top.packageName);
+            // Always elevate DualStack app scheduling (no prop gating).
+            // Apply 3 times, 5 seconds apart, to catch newly spawned threads.
+            scheduleDualStackElevation(topTask.mTaskId, top.packageName, mWm.mCurrentUserId);
+        }
+
+        // Make sure the mirror is created first. If we purge display-2 content before the mirror
+        // exists, the system may relaunch secondary HOME immediately and steal focus back.
+        createSurfacesIfNeeded(t, primary, secondary, top);
+
+        // Performance: enforce "mirror-only" on secondary display to prevent any underlay
+        // app rendering/composition cost on display-2 while dual-stack is active.
+        suppressSecondaryDisplayContentUnderMirror(t, secondary, top.packageName);
+
+        // Critical for controller focus: keep the top-focused display on DEFAULT_DISPLAY while
+        // dual-stack is active. Also explicitly re-focus the dual-stack activity if needed.
+        ensurePrimaryDisplayFocus(topTask);
+        ensureTopActivityFocused(top);
+
         // Track the currently top-resumed ActivityRecord for logging / debugging.
         mActiveActivity = top;
-
-        // Always ensure our mirrors are bound to the current render surface on each traversal.
-        // createSurfacesIfNeeded() will cheaply no-op when the source hasn't changed and
-        // both mirrors are already valid.
-        createSurfacesIfNeeded(t, primary, secondary, top);
 
         if (mAppXformTarget == null || !mAppXformTarget.isValid()
                 || mSecondaryMirror == null || !mSecondaryMirror.isValid()) {
@@ -232,6 +400,117 @@ final class DualStackController {
         }
 
         applyTransforms(t, primary, secondary, top);
+    }
+
+    /**
+     * When dual-stack is active, we must keep DEFAULT_DISPLAY as the top-focused display.
+     *
+     * logs show mTopFocusedDisplayId=2 and imeLayeringTarget in display#2 pointing at
+     * SecondaryDisplayLauncher. That focus steal breaks controller input and also interferes
+     * with the portrait enforcement path in WMS mapOrientationRequest() (top-resumed/focus
+     * becomes inconsistent after wake).
+     *
+     * We solve this by explicitly bringing the dual-stack task to the front again when we
+     * detect we are not top-focused on DEFAULT_DISPLAY.
+     */
+    private void ensurePrimaryDisplayFocus(Task topTask) {
+        if (topTask == null) return;
+        final DisplayContent topFocused = mWm.mRoot.getTopFocusedDisplayContent();
+        if (topFocused == null) return;
+        if (topFocused.getDisplayId() == DEFAULT_DISPLAY) return;
+        try {
+            // Direct call into ATMS (same process). This also reasserts focus/input routing.
+            mWm.mAtmService.moveTaskToFront(
+                    (IApplicationThread) null, "android", topTask.mTaskId, 0 /* flags */, null);
+        } catch (Throwable e) {
+            Slog.w(TAG, "DualStack failed to re-focus primary display task=" + topTask.mTaskId, e);
+        }
+    }
+ 
+    /**
+     * Ensures the dual-stack app remains the *focused window* on DEFAULT_DISPLAY.
+     *
+     * Moving the task to front is often sufficient, but on some builds display-2 HOME/IME can
+     * still become the focused display/window briefly (stealing controller input). This is a
+     * best-effort reinforcement.
+     */
+    private void ensureTopActivityFocused(ActivityRecord top) {
+        if (top == null) return;
+        try {
+            // Re-assert focus by moving the task to front again. This is intentionally cheap
+            // and guarded by the top-focused display check in ensurePrimaryDisplayFocus().
+            final Task task = top.getTask();
+            if (task == null) return;
+            final DisplayContent topFocused = mWm.mRoot.getTopFocusedDisplayContent();
+            if (topFocused == null) return;
+            if (topFocused.getDisplayId() != DEFAULT_DISPLAY) {
+                mWm.mAtmService.moveTaskToFront(
+                        (IApplicationThread) null, "android", task.mTaskId, 0 /* flags */, null);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+ 
+    private void suppressSecondaryDisplayContentUnderMirror(Transaction t, DisplayContent secondary,
+            String dualStackPackage) {
+        if (t == null || secondary == null) return;
+
+        // Hide all secondary windowing content so nothing underneath the mirror is composited.
+        final SurfaceControl secondaryWindowingLayer = secondary.getWindowingLayer();
+        if (secondaryWindowingLayer != null && secondaryWindowingLayer.isValid()) {
+            t.hide(secondaryWindowingLayer);
+            mSecondaryContentHidden = true;
+        }
+
+        // Purge any tasks that (re)appear on the secondary display; throttle for stability.
+        final long now = SystemClock.uptimeMillis();
+        if (now - mLastSecondaryPurgeUptimeMs < SECONDARY_PURGE_MIN_INTERVAL_MS) {
+            return;
+        }
+        mLastSecondaryPurgeUptimeMs = now;
+
+        // Reuse lists to reduce allocations/GC pressure.
+        mTmpSecondaryTasksToRemove.clear();
+        mTmpSecondaryKillProcFlags.clear();
+        secondary.forAllLeafTasks(task -> {
+            if (task == null) return;
+            final ActivityRecord top = task.getTopMostActivity();
+            if (top == null) return;
+            final String pkg = top.packageName;
+            if (pkg == null || pkg.isEmpty()) return;
+            // Defensive: never purge the active dual-stack package (it should not be on display-2).
+            if (dualStackPackage != null && dualStackPackage.equals(pkg)) return;
+            mTmpSecondaryTasksToRemove.add(task);
+            // IMPORTANT: do not kill the Launcher3 process. Killing it will also kill the
+            // taskbar on DEFAULT_DISPLAY. We only want to remove the secondary-display HOME task.
+            mTmpSecondaryKillProcFlags.add(!PACKAGE_LAUNCHER3.equals(pkg));
+        }, true /* traverseTopToBottom */);
+
+        for (int i = 0; i < mTmpSecondaryTasksToRemove.size(); i++) {
+            final Task task = mTmpSecondaryTasksToRemove.get(i);
+            try {
+                final boolean doKill = mTmpSecondaryKillProcFlags.get(i);
+                // doKill=true stops producers (Skia/GammaShader) from generating buffers.
+                // For Launcher3 secondary display home, doKill=false to preserve taskbar process.
+                mWm.mAtmService.mTaskSupervisor.removeTask(
+                        task, doKill /* killProcess */, true /* removeFromRecents */,
+                        "dualstack-secondary-purge");
+            } catch (Throwable e) {
+                Slog.w(TAG, "DualStack failed purging secondary taskId=" + task.mTaskId, e);
+            }
+        }
+    }
+
+    private void setRuntimeDualStackActive(boolean active) {
+        final String desired = active ? "1" : "0";
+        final String current = SystemProperties.get(PROP_RUNTIME_ACTIVE, "0");
+        if (desired.equals(current)) return;
+        try {
+            SystemProperties.set(PROP_RUNTIME_ACTIVE, desired);
+        } catch (Throwable e) {
+            // Non-fatal: mirroring must continue even if we can't set the runtime prop.
+            Slog.w(TAG, "Failed setting " + PROP_RUNTIME_ACTIVE + "=" + desired, e);
+        }
     }
 
     private DisplayContent findSecondaryInternalDisplayLocked() {
@@ -279,9 +558,11 @@ final class DualStackController {
                     DUALSTACK_TALL_WIDTH,
                     DUALSTACK_TALL_HEIGHT);
             mForcedTallSizeApplied = true;
-            Slog.d(TAG, "DualStack forced tall size "
-                    + DUALSTACK_TALL_WIDTH + "x" + DUALSTACK_TALL_HEIGHT
-                    + " on display " + DEFAULT_DISPLAY);
+            if (DEBUG) {
+                Slog.d(TAG, "DualStack forced tall size "
+                        + DUALSTACK_TALL_WIDTH + "x" + DUALSTACK_TALL_HEIGHT
+                        + " on display " + DEFAULT_DISPLAY);
+            }
         } catch (Exception e) {
             Slog.w(TAG, "Failed to apply forced tall display size", e);
         }
@@ -289,41 +570,36 @@ final class DualStackController {
 
     private void createSurfacesIfNeeded(Transaction t, DisplayContent primary,
             DisplayContent secondary, ActivityRecord top) {
-        // Create two mirrors of the app surface:
-        //  - one on the primary display windowing layer (bottom half by default),
-        //  - one on the secondary display windowing layer (top half by default).
+        // Create two mirrors of the *entire* primary display windowing tree:
+        //  - one shown on the primary display (bottom half by default),
+        //  - one shown on the secondary internal display (top half by default).
         //
-        // The original app surfaces remain owned by WM and continue to receive
-        // input, but visually we only show the mirrored copies on both displays.
-        // This lets us apply different crops for primary and secondary without
-        // fighting any letterboxing / transforms applied to the task itself.
+        // By mirroring the windowing layer instead of only the top activity's surface, we
+        // bring all system UI that is part of the primary display into scope (status bar,
+        // taskbar, notification shade, volume dialogs, overlays, etc.).
+        //
+        // The original surfaces remain owned by WM and continue to receive input. Visually
+        // we place the mirrors above the real window tree and apply different crops on each
+        // display to achieve the split.
         SurfaceControl source = null;
-        final SurfaceControl arSc = top.getSurfaceControl();
-        if (arSc != null && arSc.isValid()) {
-            source = arSc;
-        } else {
-            final WindowState mainWin = top.findMainWindow();
-            if (mainWin != null) {
-                final SurfaceControl sc = mainWin.getSurfaceControl();
-                if (sc != null && sc.isValid()) {
-                    source = sc;
-                }
+        if (primary != null) {
+            final SurfaceControl wl = primary.getWindowingLayer();
+            if (wl != null && wl.isValid()) {
+                source = wl;
             }
         }
 
         if (source == null) {
-            Slog.w(TAG, "createSurfacesIfNeeded: no valid source surface for " + top);
+            Slog.w(TAG, "createSurfacesIfNeeded: no valid windowing layer surface");
             return;
         }
 
         final boolean havePrimary = mAppXformTarget != null && mAppXformTarget.isValid();
         final boolean haveSecondary = mSecondaryMirror != null && mSecondaryMirror.isValid();
 
-        // If both mirrors are already alive *and* we are still mirroring from the same
-        // render root, keep them and just update crops / matrices in applyTransforms().
-        // As soon as the Activity's render root changes (new VRI/BBQ adapter, new BLAST,
-        // etc.), we want to rebind our mirrors to the new SurfaceControl even if the
-        // old ones are still "valid".
+        // If both mirrors are already alive and we are still mirroring from the same
+        // windowing layer surface, keep them and just update crops / matrices in
+        // applyTransforms().
         if (havePrimary && haveSecondary && mSourceSurface == source) {
             return;
         }
@@ -347,33 +623,70 @@ final class DualStackController {
         // From this point on we are rebinding to a fresh source.
         mSourceSurface = source;
 
-        // Primary mirror (bottom half by default).
+        // Primary mirror.
         mAppXformTarget = SurfaceControl.mirrorSurface(source);
-        // Attach to the primary display *windowing* layer so that normal system
-        // UI (status bar, taskbar, volume, global actions, etc.) continues to
-        // render above app content via the separate “above app” containers.
-        t.reparent(mAppXformTarget, primary.getWindowingLayer());
-        // Make this mirror the topmost app layer inside the windowing hierarchy,
-        // so SurfaceFlinger/HWC prefer it over the original BLAST surface when
-        // picking the visible representation of the activity on Display 0, while
-        // still keeping the entire windowing tree below the SystemUI containers.
-        //
-        // Using the windowing layer itself as the relative anchor ensures we
-        // only compete with other app/task content and not with the above-app
-        // SystemUI roots.
-        t.setRelativeLayer(mAppXformTarget, primary.getWindowingLayer(), /* relativeZ */ +1);
+        // Attach above the real windowing tree so the mirror is the only visible content.
+        t.reparent(mAppXformTarget, primary.getOverlayLayer());
+        t.setLayer(mAppXformTarget, Integer.MAX_VALUE / 2);
+        // Apply nearest-neighbor sampling once at creation time (no need to re-apply per frame).
+        setNoBilinearFilteringIfSupported(t, mAppXformTarget);
         t.show(mAppXformTarget);
 
-        // Secondary mirror (top half by default).
+        // Secondary mirror.
         mSecondaryMirror = SurfaceControl.mirrorSurface(source);
-        // Same idea for the secondary display: attach to the windowing layer
-        // instead of the overlay layer so that any per-display overlays can
-        // still appear above us if they exist. On this device we do not expect
-        // full SystemUI on the secondary panel, so a simple high layer value is
-        // sufficient.
-        t.reparent(mSecondaryMirror, secondary.getWindowingLayer());
+        t.reparent(mSecondaryMirror, secondary.getOverlayLayer());
         t.setLayer(mSecondaryMirror, Integer.MAX_VALUE / 2);
+        // Apply nearest-neighbor sampling once at creation time.
+        setNoBilinearFilteringIfSupported(t, mSecondaryMirror);
         t.show(mSecondaryMirror);
+    }
+
+    /**
+     * Request nearest-neighbor sampling for the given surface if the platform exposes a
+     * Transaction API for it.
+     *
+     * Some platforms expose Transaction#setFiltering(SurfaceControl, boolean). If present:
+     *   filtering=false => nearest-neighbor
+     * We intentionally keep this best-effort, because the exact API name can vary across
+     * branches/vendor merges.
+     */
+    private static void setNoBilinearFilteringIfSupported(Transaction t, SurfaceControl sc) {
+        if (t == null || sc == null || !sc.isValid()) return;
+
+        if (!sFilterMethodResolved) {
+            sFilterMethodResolved = true;
+            // Try the common AOSP name first.
+            try {
+                sSetFilteringMethod = Transaction.class.getMethod(
+                        "setFiltering", SurfaceControl.class, boolean.class);
+            } catch (NoSuchMethodException ignored) {
+            }
+            // Try a couple of vendor/common alternates.
+            if (sSetFilteringMethod == null) {
+                try {
+                    sSetFilteringMethod = Transaction.class.getMethod(
+                            "setFilter", SurfaceControl.class, boolean.class);
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+            if (sSetFilteringMethod == null) {
+                try {
+                    sSetFilteringMethod = Transaction.class.getMethod(
+                            "setLayerStackFiltering", SurfaceControl.class, boolean.class);
+                } catch (NoSuchMethodException ignored) {
+                }
+            }
+        }
+
+        final Method m = sSetFilteringMethod;
+        if (m == null) return;
+
+        try {
+            // Pass "false" to request nearest-neighbor sampling.
+            m.invoke(t, sc, false);
+        } catch (IllegalAccessException | IllegalArgumentException | InvocationTargetException e) {
+            // One-time best-effort. If this fails at runtime, silently fall back to default.
+        }
     }
 
     private void applyTransforms(Transaction t, DisplayContent primary,
@@ -412,65 +725,11 @@ final class DualStackController {
         // to provide the visual framing.
         suppressLetterboxForTopActivity(t, top);
 
-        // Try to infer the app's *actual* content bounds from the top activity configuration.
-        // For classic dual-stack apps like DraStic that already render at 640x960, this will
-        // typically be 640x960. For size-compat apps like RSDK that are running in a smaller
-        // 480x640 box, this lets us scale that box up without dragging WM's own
-        // letterbox bars into the mirrored view.
+        // We are mirroring the full primary windowing tree, so always split the full
+        // forced tall canvas (640x960) rather than attempting to infer per-app bounds.
         int appW = DUALSTACK_TALL_WIDTH;
         int appH = DUALSTACK_TALL_HEIGHT;
-        // Horizontal offset of the real app content inside the root / display coordinates.
-        // For compat apps like RSDK, the live 3:4 content is narrower than the window and
-        // is centered, so there are explicit left/right letterbox margins we want to skip.
         int contentLeft = 0;
-        try {
-            final Rect appBounds =
-                    top.getConfiguration().windowConfiguration.getAppBounds();
-            if (appBounds != null && !appBounds.isEmpty()) {
-                final int bw = appBounds.width();
-                final int bh = appBounds.height();
-                if (bw > 0 && bh > 0) {
-                    // Heuristic:
-                    //  - If the app's height is "almost" our tall canvas (e.g. DraStic
-                    //    reporting ~926px because of insets), treat it as a full 640x960
-                    //    so the split is exactly 480/480.
-                    //  - Otherwise (e.g. 480x640 size-compat), the underlying content is
-                    //    effectively 3:4 portrait (480x640) centered inside a narrower
-                    //    compat box (e.g. 400x640). In that case we:
-                    //      * recover the full 3:4 width from the height, and
-                    //      * compute a crop region in root coordinates that skips
-                    //        any left/right letterbox bars.
-                    final int tallThreshold = (DUALSTACK_TALL_HEIGHT * 4) / 5; // 80% of 960 = 768
-                    if (bh >= tallThreshold) {
-                        // Treat as full tall canvas.
-                        appW = DUALSTACK_TALL_WIDTH;
-                        appH = DUALSTACK_TALL_HEIGHT;
-                        contentLeft = 0;
-                    } else {
-                        // Compat / letterboxed app (e.g. RSDK).
-                        // bh is the vertical canvas (e.g. 640).
-                        // Real content is roughly 3:4 portrait, so infer width from height.
-                        final int inferredCompatW = (bh * 3) / 4;   // e.g. 480 when bh=640
-                        final int effectiveW = Math.max(bw, inferredCompatW);
-
-                        appW = Math.min(DUALSTACK_TALL_WIDTH, effectiveW);
-                        appH = Math.min(DUALSTACK_TALL_HEIGHT, bh);
-
-                        // App content is horizontally centered inside appBounds; compute
-                        // the left edge in root coordinates and clamp to the 640-wide canvas.
-                        final int centerX = appBounds.left + (bw / 2);
-                        contentLeft = centerX - (appW / 2);
-                        if (contentLeft < 0) {
-                            contentLeft = 0;
-                        } else if (contentLeft + appW > DUALSTACK_TALL_WIDTH) {
-                            contentLeft = DUALSTACK_TALL_WIDTH - appW;
-                        }
-                    }
-                }
-            }
-        } catch (Throwable tIgnored) {
-            // If anything goes wrong, fall back to the fixed tall canvas.
-        }
 
         if (appW <= 0 || appH <= 0) {
             return;
@@ -529,7 +788,7 @@ final class DualStackController {
         }
 
         // PRIMARY:
-        // Show the chosen half (bottom by default) scaled to the tall logical height.
+        // Show the chosen half (bottom by default) scaled to the final ArrayList<Task> toRemove = new ArrayList<>();tall logical height.
         if (mAppXformTarget != null) {
             t.setWindowCrop(mAppXformTarget, primaryCrop);
             t.setMatrix(mAppXformTarget, primarySx, 0f, 0f, primarySy);
@@ -542,8 +801,10 @@ final class DualStackController {
             // the primary display even if WM laid it out with an internal margin.
             t.setPosition(mAppXformTarget, primaryTx, primaryTy);
 
-            Slog.d(TAG, "DualStack primary crop=" + primaryCrop
-                    + " sx=" + primarySx + " sy=" + primarySy);
+            if (DEBUG) {
+                Slog.d(TAG, "DualStack primary crop=" + primaryCrop
+                        + " sx=" + primarySx + " sy=" + primarySy);
+            }
         }
 
         // SECONDARY:
@@ -555,11 +816,13 @@ final class DualStackController {
             // the primary and there is no visible left gutter.
             t.setPosition(mSecondaryMirror, secondaryTx, 0f);
 
-            Slog.d(TAG, "DualStack secondary crop=" + secondaryCrop
-                    + " app=" + appW + "x" + appH
-                    + " disp0=" + primaryDw + "x" + primaryDh
-                    + " disp2=" + secondaryDw + "x" + secondaryDh
-                    + " sx=" + secondarySx + " sy=" + secondarySy);
+            if (DEBUG) {
+                Slog.d(TAG, "DualStack secondary crop=" + secondaryCrop
+                        + " app=" + appW + "x" + appH
+                        + " disp0=" + primaryDw + "x" + primaryDh
+                        + " disp2=" + secondaryDw + "x" + secondaryDh
+                        + " sx=" + secondarySx + " sy=" + secondarySy);
+            }
         }
     }
  
@@ -612,6 +875,354 @@ final class DualStackController {
         updateMirroringIfNeeded(t);
         t.apply();
     }
+ 
+    private void maybeKillBackgroundAppsForDualStackLocked(Task dualStackTask,
+            String dualStackPackage) {
+        if (!mEnabled || !mKillPackagesEnabled) {
+            return;
+        }
+        if (dualStackTask == null || dualStackPackage == null || dualStackPackage.isEmpty()) {
+            return;
+        }
+
+        final int taskId = dualStackTask.mTaskId;
+        if (taskId == mLastKillTaskId) {
+            return;
+        }
+
+        // IMPORTANT: We intentionally do NOT keep other "foreground" packages on other displays.
+        // When a dualstack app enters the foreground, we want to kill everything else,
+        // including whatever is currently focused/resumed on the secondary display.
+        final ArraySet<String> keep = new ArraySet<>();
+        keep.add(dualStackPackage); // Only keep the dualstack app itself.
+        keep.add("android");
+        keep.add("com.android.systemui");
+        addNeverKillPackages(keep);
+
+        final int userId = mWm.mCurrentUserId;
+        final ArraySet<String> keepCopy = new ArraySet<>(keep);
+        mLastKillTaskId = taskId;
+
+        mWm.mH.post(() -> killAllAppsExcept(keepCopy, userId));
+    }
+
+    private void scheduleDualStackElevation(int taskId, String pkg, int userId) {
+        if (pkg == null || pkg.isEmpty()) {
+            return;
+        }
+        if (taskId == mLastElevateTaskId) {
+            return;
+        }
+
+        mLastElevateTaskId = taskId;
+        final int seq = ++mElevateSeq;
+
+        for (int attempt = 0; attempt < DUALSTACK_ELEVATE_ATTEMPTS; attempt++) {
+            final int attemptIndex = attempt;
+            final long delayMs = (long) attemptIndex * (long) DUALSTACK_ELEVATE_INTERVAL_MS;
+            mWm.mH.postDelayed(() -> {
+                if (seq != mElevateSeq) {
+                    return;
+                }
+                elevateDualStackPackage(pkg, userId, attemptIndex + 1);
+            }, delayMs);
+        }
+    }
+
+    private void elevateDualStackPackage(String pkg, int userId, int attemptNo) {
+        final Context context = mWm.mContext;
+        final ActivityManager am =
+                (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am == null) {
+            return;
+        }
+
+        final List<ActivityManager.RunningAppProcessInfo> running = am.getRunningAppProcesses();
+        if (running == null || running.isEmpty()) {
+            return;
+        }
+
+        final ArraySet<Integer> pids = new ArraySet<>();
+        for (int i = 0; i < running.size(); i++) {
+            final ActivityManager.RunningAppProcessInfo proc = running.get(i);
+            if (proc == null || proc.pkgList == null || proc.pid <= 0) {
+                continue;
+            }
+            if (android.os.UserHandle.getUserId(proc.uid) != userId) {
+                continue;
+            }
+            boolean matches = false;
+            for (int j = 0; j < proc.pkgList.length; j++) {
+                final String p = proc.pkgList[j];
+                if (pkg.equals(p)) {
+                    matches = true;
+                    break;
+                }
+            }
+            if (matches) {
+                pids.add(proc.pid);
+            }
+        }
+
+        if (pids.isEmpty()) {
+            return;
+        }
+
+        final int nice = -20;
+        final int rtPrio = 90;
+
+        for (int i = 0; i < pids.size(); i++) {
+            final int pid = pids.valueAt(i);
+
+            // Process main thread tid is typically pid; apply anyway.
+            applyThreadNice(pid, nice);
+            applyThreadRt(pid, rtPrio);
+
+            // Apply to all threads.
+            final File taskDir = new File("/proc/" + pid + "/task");
+            final File[] threads = taskDir.listFiles();
+            if (threads == null || threads.length == 0) {
+                continue;
+            }
+            for (int t = 0; t < threads.length; t++) {
+                final File tf = threads[t];
+                if (tf == null) continue;
+                final String name = tf.getName();
+                if (name == null || name.isEmpty()) continue;
+                final int tid;
+                try {
+                    tid = Integer.parseInt(name);
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                applyThreadNice(tid, nice);
+                applyThreadRt(tid, rtPrio);
+            }
+        }
+
+        Slog.i(TAG, "DualStack elevated " + pkg
+                + " (attempt " + attemptNo + "/" + DUALSTACK_ELEVATE_ATTEMPTS + ")"
+                + " pids=" + pids);
+    }
+
+    private static void applyThreadNice(int tid, int nice) {
+        try {
+            // Process.setThreadPriority maps directly to Linux nice ranges (-20..19).
+            Process.setThreadPriority(tid, nice);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void applyThreadRt(int tid, int prio) {
+        try {
+            // Best-effort. Some kernels/selinux policies will reject RT for non-root.
+            Process.setThreadScheduler(tid, Process.SCHED_FIFO, prio);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void addNeverKillPackages(ArraySet<String> out) {
+        if (out == null) return;
+        for (int i = 0; i < NEVER_KILL_PACKAGES.length; i++) {
+            out.add(NEVER_KILL_PACKAGES[i]);
+        }
+    }
+
+    private static boolean isNeverKillPackage(String pkg) {
+        if (pkg == null) return false;
+        for (int i = 0; i < NEVER_KILL_PACKAGES.length; i++) {
+            if (pkg.equals(NEVER_KILL_PACKAGES[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void killAllAppsExcept(ArraySet<String> keepPackages, int userId) {
+        final Context context = mWm.mContext;
+        final ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        final PackageManager pm = context.getPackageManager();
+
+        if (am == null || pm == null) {
+            return;
+        }
+ 
+        // Ensure the never-kill list is always enforced even if caller forgets.
+        addNeverKillPackages(keepPackages);
+
+        // Keep the current IME to avoid input disruptions while switching apps.
+        try {
+            final String ime = Settings.Secure.getStringForUser(
+                    context.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD, userId);
+            if (ime != null && !ime.isEmpty()) {
+                final int slash = ime.indexOf('/');
+                final String imePkg = (slash > 0) ? ime.substring(0, slash) : ime;
+                if (!imePkg.isEmpty()) {
+                    keepPackages.add(imePkg);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        final List<ActivityManager.RunningAppProcessInfo> running = am.getRunningAppProcesses();
+        if (running == null || running.isEmpty()) {
+            return;
+        }
+
+        final ArraySet<String> killed = new ArraySet<>();
+        for (int i = 0; i < running.size(); i++) {
+            final ActivityManager.RunningAppProcessInfo proc = running.get(i);
+            if (proc == null || proc.pkgList == null) {
+                continue;
+            }
+            for (int j = 0; j < proc.pkgList.length; j++) {
+                final String pkg = proc.pkgList[j];
+                if (pkg == null || pkg.isEmpty()) {
+                    continue;
+                }
+                if (isNeverKillPackage(pkg)) {
+                    continue;
+                }
+                if (keepPackages.contains(pkg) || killed.contains(pkg)) {
+                    continue;
+                }
+                try {
+                    // If GammaOS launch-guard is enabled, prefer RetroArch's clean quit path
+                    // over force-stopping it. This mirrors the behaviour used in
+                    // ActivityTaskManagerService.maybeForceRestartGammaLaunchGuard().
+                    if (shouldAttemptRetroarchCleanQuit(pkg)) {
+                        final boolean needsForceStop = requestRetroarchCleanQuit(pkg, userId, am);
+                        if (!needsForceStop) {
+                            killed.add(pkg);
+                            Slog.i(TAG, "DualStack RetroArch clean quit succeeded: " + pkg);
+                            continue;
+                        }
+                        Slog.i(TAG, "DualStack RetroArch clean quit timed out; force-stopping: " + pkg);
+                    }
+
+                    final ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                    if (ai == null) {
+                        continue;
+                    }
+                    // Never kill core system UIDs, but do allow killing system apps like Launcher.
+                    if (ai.uid < Process.FIRST_APPLICATION_UID) {
+                        continue;
+                    }
+                    am.forceStopPackage(pkg);
+                    killed.add(pkg);
+                    Slog.i(TAG, "DualStack killed package: " + pkg);
+                } catch (PackageManager.NameNotFoundException ignored) {
+                } catch (Throwable e) {
+                    Slog.w(TAG, "DualStack failed to kill package " + pkg, e);
+                }
+            }
+        }
+        Slog.i(TAG, "DualStack kill sweep complete. Kept=" + keepPackages + " killed=" + killed);
+    }
+
+ 
+    private static boolean shouldAttemptRetroarchCleanQuit(String pkg) {
+        if (pkg == null) return false;
+        if (!pkg.startsWith("com.retroarch")) return false;
+        return SystemProperties.getBoolean(PROP_LAUNCH_GUARD_ENABLED, /* def */ false);
+    }
+
+    /**
+     * Attempt to cleanly quit RetroArch (any com.retroarch* package) by:
+     *  - finding a running RetroArch task for the given user
+     *  - bringing it to the foreground
+     *  - injecting an ESC key (down+up)
+     *  - waiting up to 10 seconds for the com.retroarch* process to exit
+     *
+     * Returns true if the caller should still force-stop afterwards, or false if the app
+     * appears to have exited cleanly.
+     *
+     * This is intentionally aligned with ActivityTaskManagerService.requestRetroarchCleanQuit(). :contentReference[oaicite:0]{index=0}
+     */
+    private boolean requestRetroarchCleanQuit(String targetPkg, int userId, ActivityManager am) {
+        int retroTaskId = -1;
+        try {
+            // Use ActivityManager.getRunningTasks() (system_server has privilege). This avoids
+            // depending on IActivityTaskManager#getTasks() signatures across branches.
+            final List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(Integer.MAX_VALUE);
+            if (tasks != null) {
+                for (int i = 0, size = tasks.size(); i < size; i++) {
+                    final ActivityManager.RunningTaskInfo info = tasks.get(i);
+                    if (info == null || info.topActivity == null) continue;
+                    if (info.userId != userId) continue;
+                    final String pkg = info.topActivity.getPackageName();
+                    if (pkg != null && pkg.startsWith("com.retroarch")) {
+                        retroTaskId = info.taskId;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // If we fail to enumerate tasks for any reason, fall back to force-stop.
+        }
+
+        if (retroTaskId != -1) {
+            try {
+                // Direct call into ATMS (same process). Use a stable callingPackage.
+                mWm.mAtmService.moveTaskToFront(
+                        (IApplicationThread) null, "android", retroTaskId, 0 /* flags */, null);
+            } catch (Throwable t) {
+                // If we cannot bring it to front, still proceed to ESC / wait.
+            }
+
+            // Give WM a brief moment to focus RetroArch.
+            SystemClock.sleep(1000);
+            injectGammaEscapeKey();
+        }
+
+        // Wait up to 10 seconds for any com.retroarch* process for this user to go away.
+        final long waitUntil = SystemClock.uptimeMillis() + 10000;
+        try {
+            while (SystemClock.uptimeMillis() < waitUntil) {
+                final List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+                boolean found = false;
+                if (procs != null) {
+                    for (int i = 0, size = procs.size(); i < size; i++) {
+                        final ActivityManager.RunningAppProcessInfo p = procs.get(i);
+                        if (p == null || p.processName == null) continue;
+                        if (!p.processName.startsWith("com.retroarch")) continue;
+                        if (UserHandle.getUserId(p.uid) != userId) continue;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    // App appears to have exited on its own; no need to force-stop.
+                    return false;
+                }
+                SystemClock.sleep(200);
+            }
+        } catch (Throwable ignored) {
+            // If anything goes wrong while waiting, fall back to force-stop.
+        }
+
+        // Still appears to be running; caller should force-stop.
+        return true;
+    }
+
+    /**
+     * Injects a synthetic ESC keypress (down+up) into the input pipeline,
+     * mirroring the behaviour used in ActivityTaskManagerService.injectGammaEscapeKey(). :contentReference[oaicite:1]{index=1}
+     */
+    private static void injectGammaEscapeKey() {
+        final long now = SystemClock.uptimeMillis();
+        final KeyEvent down = new KeyEvent(now, now,
+                KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE, 0 /* repeat */,
+                0 /* metaState */, KeyCharacterMap.VIRTUAL_KEYBOARD, 0 /* scancode */,
+                0 /* flags */, InputDevice.SOURCE_KEYBOARD);
+        final KeyEvent up = KeyEvent.changeAction(down, KeyEvent.ACTION_UP);
+
+        final InputManager im = InputManager.getInstance();
+        if (im != null) {
+            im.injectInputEvent(down, InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
+            im.injectInputEvent(up, InputManager.INJECT_INPUT_EVENT_MODE_ASYNC);
+        }
+    }
 
     /**
      * Reverts any forced tall size applied in {@link #applyForcedTallSizeIfNeeded()}.
@@ -627,7 +1238,9 @@ final class DualStackController {
         mClearingTallSize = true;
         try {
             mWm.clearForcedDisplaySize(DEFAULT_DISPLAY);
-            Slog.d(TAG, "DualStack cleared forced tall size on display " + DEFAULT_DISPLAY);
+            if (DEBUG) {
+                Slog.d(TAG, "DualStack cleared forced tall size on display " + DEFAULT_DISPLAY);
+            }
         } catch (Exception e) {
             Slog.w(TAG, "Failed to clear forced tall display size", e);
         } finally {
@@ -639,6 +1252,25 @@ final class DualStackController {
     }
 
     private void teardown(Transaction t) {
+        // Clear runtime flag so apps can see secondary display again after dual-stack ends.
+        setRuntimeDualStackActive(false);
+
+        // If we hid the secondary display's windowing layer, restore it as we exit dual-stack.
+        if (mSecondaryContentHidden && mSecondaryDisplayId != -1) {
+            final DisplayContent secondary = mWm.mRoot.getDisplayContent(mSecondaryDisplayId);
+            if (secondary != null) {
+                final SurfaceControl wl = secondary.getWindowingLayer();
+                if (wl != null && wl.isValid()) {
+                    try {
+                        t.show(wl);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+        mSecondaryContentHidden = false;
+        mLastSecondaryPurgeUptimeMs = 0;
+
         if (mAppXformTarget != null) {
             try {
                 t.setWindowCrop(mAppXformTarget, (Rect) null);
